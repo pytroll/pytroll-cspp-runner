@@ -1,0 +1,43 @@
+[build-system]
+requires = ["setuptools>=80", "setuptools-scm>=8"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cspp_runner"
+dynamic = ["version"]
+description = "Pytroll runner for CSPP"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "GPL-3.0-or-later"
+authors = [
+    {name = "Martin Raspaud", email = "martin.raspaud@smhi.se"},
+    {name = "Adam Dybroe", email = "adam.dybroe@smhi.se"},
+]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Science/Research",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Scientific/Engineering",
+]
+dependencies = [
+    "posttroll>1.7",
+    "trollsift",
+]
+
+[project.urls]
+Homepage = "https://github.com/pytroll/pytroll-cspp-runner"
+
+[project.scripts]
+viirs_dr_runner = "cspp_runner.viirs_dr_runner:main"
+
+[tool.setuptools]
+packages = ["cspp_runner"]
+include-package-data = false
+
+[tool.setuptools_scm]
+# Get the version from Git tags, as in the previous setup.py.
