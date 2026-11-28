@@ -41,3 +41,14 @@ include-package-data = false
 
 [tool.setuptools_scm]
 # Get the version from Git tags, as in the previous setup.py.
+
+[tool.isort]
+sections = ["FUTURE", "STDLIB", "THIRDPARTY", "FIRSTPARTY", "LOCALFOLDER"]
+profile = "black"
+skip_gitignore = true
+default_section = "THIRDPARTY"
+known_first_party = "cspp_runner"
+line_length = 120
+
+[tool.black]
+line-length = 120
