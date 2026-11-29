@@ -1,4 +1,4 @@
-# Copyright (c) 2021 pytroll-cspp-runner developers
+# Copyright (c) 2021, 2026 pytroll-cspp-runner developers
 
 # This program is free software: you can redistribute it and/or modify
 # it under the terms of the GNU General Public License as published by
@@ -18,9 +18,9 @@
 import datetime
 import logging
 import os
-import signal
 import unittest.mock
 
+from posttroll.testing import patched_publisher
 import posttroll.message
 import pytest
 
@@ -37,6 +37,7 @@ def fakefile(tmp_path):
 
 @pytest.fixture
 def fakemessage(fakefile):
+    """Create a fake message."""
     return posttroll.message.Message(
             rawstr="pytroll://file/snpp/viirs/direktempfang file "
             "pytroll@oflks333.dwd.de 2021-12-20T15:01:02.780614 v1.01 "
@@ -52,6 +53,7 @@ def fakemessage(fakefile):
 
 @pytest.fixture
 def fake_result_names(tmp_path):
+    """Fake filenames for a resulting SDR granule."""
     p = tmp_path / "results"
     all = []
     for lbl in ["GMTCO", "SVM02", "SVM09", "SVM10", "SVM12"]:
@@ -72,6 +74,7 @@ def fake_result_names(tmp_path):
 
 @pytest.fixture
 def fake_results(tmp_path, fake_result_names):
+    """Fake a result file."""
     p = tmp_path / "results"
     p.mkdir(parents=True, exist_ok=True)
     created = []
@@ -174,7 +177,8 @@ def test_update_nominal(monkeypatch, tmp_path, caplog, funcname, label):
 def test_update_error(monkeypatch, tmp_path, caplog, funcname):
     """Check that a failed LUT update is logged to stderr.
 
-    And that the stampfile is NOT updated in this case."""
+    And that the stampfile is NOT updated in this case.
+    """
     import cspp_runner.runner
     updater = getattr(cspp_runner.runner, funcname)
     monkeypatch.setenv("CSPP_WORKDIR", os.fspath(tmp_path / "env"))
@@ -297,83 +301,96 @@ nameservers:
 """
 
 
+@pytest.fixture
+def rolling_sdr_results(tmp_path):
+    """Create SDR names consistent with the synthetic Suomi-NPP RDR."""
+    result_dir = tmp_path / "sdr_products"
+    result_dir.mkdir()
+    files = []
+    for product in ("GMTCO", "SVM02", "SVM09", "SVM10", "SVM12"):
+        name = (
+            f"{product}_npp_d20211217_t0959003_e1011484_b00042_"
+            "c20211217101206466000_cspp_dev.h5"
+        )
+        path = result_dir / name
+        path.touch()
+        files.append(os.fspath(path))
+    return files
+
+
+@pytest.mark.parametrize("update_luts", [False, True], ids=["fresh-luts", "stale-luts"])
 def test_rolling_runner(tmp_path, caplog, monkeypatch, fakemessage,
-                        fake_results):
-    """Test NPP rolling runner."""
+                        rolling_sdr_results, fakefile, update_luts):
+    """Process and publish a complete pass without signals or remote services."""
     from cspp_runner.runner import npp_rolling_runner
 
-    class TimeOut(Exception):
-        pass
+    class StopAfterFirstPass(Exception):
+        """End the otherwise continuous runner after one completed cycle."""
 
-    def handler(signum, frame):
-        raise TimeOut()
-
-    fake_workdir = tmp_path / "workdir"
+    workdir = tmp_path / "workdir"
+    workdir.mkdir()
+    publisher_config = tmp_path / "publisher.yaml"
+    publisher_config.write_text(fake_publisher_config_contents, encoding="ascii")
+    monkeypatch.setenv("CSPP_WORKDIR", os.fspath(workdir))
 
     def fake_spawn_cspp(current_granule, *glist, viirs_sdr_call,
                         viirs_sdr_options):
-        fake_workdir.mkdir(exist_ok=True, parents=True)
+        return os.fspath(workdir), rolling_sdr_results
 
-        return (os.fspath(fake_workdir), fake_results)
-    yaml_conf = tmp_path / "publisher.yaml"
-    with yaml_conf.open(mode="wt", encoding="ascii") as fp:
-        fp.write(fake_publisher_config_contents)
+    def receive_one_pass(*args, **kwargs):
+        """Return the first pass once, then exit after its publication."""
+        if receive_one_pass.calls:
+            raise StopAfterFirstPass
+        receive_one_pass.calls += 1
+        return iter((fakemessage, None))
 
-    monkeypatch.setenv("CSPP_WORKDIR", os.fspath(fake_workdir))
-    with unittest.mock.patch("posttroll.subscriber.Subscribe") as psS, \
-         unittest.mock.patch("cspp_runner.runner.Publish"), \
-         unittest.mock.patch("cspp_runner.runner.spawn_cspp", new=fake_spawn_cspp) as crs, \
+    receive_one_pass.calls = 0
+
+    with unittest.mock.patch("posttroll.subscriber.Subscribe") as subscriber, \
+         patched_publisher() as published, \
+         unittest.mock.patch("cspp_runner.runner.spawn_cspp",
+                             new=fake_spawn_cspp), \
+         unittest.mock.patch("cspp_runner.runner.fix_rdrfile",
+                             return_value=(os.fspath(fakefile), 42)), \
+         unittest.mock.patch("cspp_runner.runner.check_lut_files",
+                             return_value=not update_luts), \
+         unittest.mock.patch("cspp_runner.runner.update_lut_files") as lut_update, \
+         unittest.mock.patch("cspp_runner.runner.update_ancillary_files") as anc_update, \
          caplog.at_level(logging.DEBUG):
-        psS.return_value.__enter__.return_value.recv.return_value = [fakemessage]
-        crs.return_value = (os.fspath(fake_workdir), fake_results)
-        try:
-            signal.signal(signal.SIGALRM, handler)
-            signal.alarm(2)
-            npp_rolling_runner(7, 24,
-                               os.fspath(tmp_path / "stamp_lut"),
-                               os.fspath(tmp_path / "lut"),
-                               "gopher://example.org/luts", "true",
-                               "gopher://example.org/ancs",
-                               os.fspath(tmp_path / "stamp_anc"),
-                               "true", "/file/available/rdr", "earth",
-                               "test",
-                               "/product/available/sdr", tmp_path / "sdr/results",
-                               "true", [],
-                               ncpus=2,
-                               publisher_config=os.fspath(yaml_conf))
-        except TimeOut:
-            pass  # probably all is fine
-        else:
-            assert False  # should never get here
-            # ensure that out of date LUT updated
-        with unittest.mock.patch("cspp_runner.runner.check_lut_files",
-                                 autospec=True) as crc, \
-             unittest.mock.patch("cspp_runner.runner.update_lut_files",
-                                 autospec=True) as cru:
-            crc.return_value = False
-            try:
-                signal.signal(signal.SIGALRM, handler)
-                signal.alarm(2)
-                npp_rolling_runner(7, 24,
-                                   os.fspath(tmp_path / "stamp_lut"),
-                                   os.fspath(tmp_path / "lut"),
-                                   "gopher://example.org/luts", "true",
-                                   "gopher://example.org/ancs",
-                                   os.fspath(tmp_path / "stamp_anc"),
-                                   "true", "/file/available/rdr", "earth",
-                                   "test",
-                                   "/product/available/sdr", tmp_path / "sdr/results",
-                                   "true", [], 2)
-            except TimeOut:
-                pass
-            else:
-                assert False
-            cru.assert_called_with(
-                    "gopher://example.org/luts",
-                    os.fspath(tmp_path / "stamp_lut"),
-                    "true")
-    assert "Dynamic ancillary data will be updated" in caplog.text
+        subscriber.return_value.__enter__.return_value.recv.side_effect = receive_one_pass
+        with pytest.raises(StopAfterFirstPass):
+            npp_rolling_runner(
+                7, 24,
+                os.fspath(tmp_path / "stamp_lut"),
+                os.fspath(tmp_path / "lut"),
+                "gopher://example.org/luts", "true",
+                "gopher://example.org/ancs",
+                os.fspath(tmp_path / "stamp_anc"),
+                "true", "/file/available/rdr", "earth", "test",
+                "/product/available/sdr", tmp_path / "sdr/results",
+                "true", [], ncpus=2,
+                publisher_config=os.fspath(publisher_config),
+            )
+
+    assert receive_one_pass.calls == 1
     assert "Received message data" in caplog.text
     assert "Now that SDR processing has completed" in caplog.text
     assert "Seconds to process SDR: " in caplog.text
     assert "Seconds since granule start: " in caplog.text
+    assert anc_update.called
+    if update_luts:
+        lut_update.assert_called_with(
+            "gopher://example.org/luts",
+            os.fspath(tmp_path / "stamp_lut"),
+            "true",
+        )
+    else:
+        lut_update.assert_not_called()
+
+    assert len(published) == 1
+    msg = posttroll.message.Message.decode(published[0])
+    assert msg.type == "dataset"
+    assert msg.data["platform_name"] == "Suomi-NPP"
+    assert msg.data["orbit_number"] == 42
+    assert msg.data["format"] == "SDR"
+    assert all("_npp_" in entry["uid"] for entry in msg.data["dataset"])
