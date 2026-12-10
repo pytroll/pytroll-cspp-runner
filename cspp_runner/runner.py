@@ -1,5 +1,5 @@
 #
-# Copyright (c) 2013 - 2023 Pytroll Developers
+# Copyright (c) 2013 - 2023, 2026 Pytroll Developers
 
 # This program is free software: you can redistribute it and/or modify
 # it under the terms of the GNU General Public License as published by
@@ -24,6 +24,7 @@ and trigger processing on direct readout RDR data (granules or full swaths).
 
 
 import os
+import queue
 import socket
 import logging
 import multiprocessing
@@ -32,6 +33,7 @@ import pathlib
 import shutil
 import stat
 import subprocess
+import threading
 import tempfile
 import time
 import yaml
@@ -405,19 +407,44 @@ class ViirsSdrProcessor:
         self.platform_name = 'unknown'  # Ex.: Suomi-NPP
         self.fullswath = False
         self.cspp_results = []
+        self.completed_results = queue.Queue()
         self.glist = []
         self.pass_start_time = None
         self.result_files = []
         self.sdr_home = level1_home
         self.message_data = None
+        self.pass_message_data = None
 
     def initialise(self):
         """Initialise the processor."""
         self.fullswath = False
         self.cspp_results = []
+        self.completed_results = queue.Queue()
         self.glist = []
         self.pass_start_time = None
         self.result_files = []
+        self.pass_message_data = None
+
+    def _submit_cspp(self, keeper, rdr_files, viirs_sdr_call,
+                     viirs_sdr_options, **kwargs):
+        """Submit CSPP and enqueue its outcome from pool callbacks."""
+        job = self.pool.apply_async(
+            spawn_cspp,
+            [keeper] + list(rdr_files),
+            {"viirs_sdr_call": viirs_sdr_call,
+             "viirs_sdr_options": viirs_sdr_options, **kwargs},
+            callback=self._on_cspp_success,
+            error_callback=self._on_cspp_error,
+        )
+        self.cspp_results.append(job)
+
+    def _on_cspp_success(self, result):
+        """Notify publication worker without publishing from the pool."""
+        self.completed_results.put((True, result))
+
+    def _on_cspp_error(self, error):
+        """Keep CSPP failures visible to the publication worker."""
+        self.completed_results.put((False, error))
 
     def pack_sdr_files(self, subd):
         """Pack the SDR files together in one directory per pass."""
@@ -436,13 +463,9 @@ class ViirsSdrProcessor:
             del self.glist[0]
             keeper = self.glist[1]
             LOG.info("Start CSPP: RDR files = " + str(self.glist))
-            self.cspp_results.append(
-                self.pool.apply_async(
-                    spawn_cspp,
-                    [keeper] + self.glist,
-                    {"viirs_sdr_call": viirs_sdr_call,
-                     "viirs_sdr_options": viirs_sdr_options,
-                     "granule_time_tolerance": granule_time_tolerance}))
+            self._submit_cspp(
+                keeper, self.glist, viirs_sdr_call, viirs_sdr_options,
+                granule_time_tolerance=granule_time_tolerance)
             LOG.debug("Inside run: Return with a False...")
             return False
         elif msg and ('platform_name' not in msg.data or 'sensor' not in msg.data):
@@ -473,6 +496,8 @@ class ViirsSdrProcessor:
 
         self.platform_name = str(msg.data['platform_name'])
         self.message_data = msg.data
+        if self.pass_message_data is None:
+            self.pass_message_data = dict(msg.data)
         start_time = msg.data['start_time']
         try:
             end_time = msg.data['end_time']
@@ -558,17 +583,99 @@ class ViirsSdrProcessor:
         LOG.info("Before call to spawn_cspp. Argument list = " +
                  str([keeper] + self.glist))
         LOG.info("Start time: %s", start_time.strftime('%Y-%m-%d %H:%M:%S'))
-        self.cspp_results.append(
-            self.pool.apply_async(
-                spawn_cspp,
-                [keeper] + self.glist,
-                {"viirs_sdr_call": viirs_sdr_call,
-                 "viirs_sdr_options": viirs_sdr_options}))
+        self._submit_cspp(keeper, self.glist, viirs_sdr_call, viirs_sdr_options)
         if self.fullswath:
             LOG.info("Full swath. Break granules loop")
             return False
 
         return True
+
+
+class CompletedSdrPublisher:
+    """Publish completed CSPP jobs while new RDRs are still being received.
+
+    The publisher is created and used exclusively by this worker thread. This
+    avoids sharing a Posttroll/ZeroMQ publisher between threads. The processor
+    still owns job scheduling and CSPP execution.
+    """
+
+    def __init__(self, processor, publisher_config, site, mode, publish_topic,
+                 poll_interval=0.1):
+        """Keep the processor and publication settings for a single pass."""
+        self.processor = processor
+        self.publisher_config = publisher_config
+        self.site = site
+        self.mode = mode
+        self.publish_topic = publish_topic
+        self.poll_interval = poll_interval
+        self._stop = threading.Event()
+        self._thread = None
+        self._error = None
+        self._subdir = None
+
+    def start(self):
+        """Start publishing independently of the RDR subscriber."""
+        self._thread = threading.Thread(target=self._run, name="viirs-sdr-publisher")
+        self._thread.start()
+
+    def finish(self):
+        """Wait for all scheduled jobs, then re-raise any publication error."""
+        self._stop.set()
+        self._thread.join()
+        if self._error is not None:
+            raise RuntimeError("Failed to publish CSPP results") from self._error
+        return self._subdir
+
+    def _run(self):
+        """Own the Posttroll publisher and publish any ready results."""
+        try:
+            with Publish(**self.publisher_config) as publisher:
+                self._collect_results(publisher)
+        except Exception as exc:
+            self._error = exc
+            LOG.exception("SDR publication worker failed")
+
+    def _collect_results(self, publisher):
+        """Publish completion callbacks, independently of reception and EOA."""
+        completed = 0
+        while True:
+            if self._stop.is_set() and completed == len(self.processor.cspp_results):
+                break
+            try:
+                succeeded, outcome = self.processor.completed_results.get(
+                    timeout=self.poll_interval)
+            except queue.Empty:
+                continue
+            if not succeeded:
+                raise RuntimeError("CSPP processing failed") from outcome
+            working_dir, result_files = outcome
+            self._publish_result(publisher, working_dir, result_files)
+            completed += 1
+
+    def _publish_result(self, publisher, working_dir, result_files):
+        """Move one completed job's SDRs into the pass directory and publish."""
+        processor = self.processor
+        if self._subdir is None:
+            self._subdir = create_subdirname(
+                processor.pass_start_time,
+                platform_name=processor.platform_name,
+                orbit=processor.orbit_number,
+            )
+            LOG.info("Create sub-directory for sdr files: %s", self._subdir)
+
+        try:
+            sdr_files = pack_sdr_files(result_files, processor.sdr_home, self._subdir)
+        finally:
+            LOG.info("Cleaning up directory %s", working_dir)
+            cleanup_cspp_workdir(working_dir)
+
+        # Make an independent snapshot rather than publishing a mutable
+        # dictionary that the receiver updates on each incoming RDR.
+        publish_sdr(
+            publisher, sdr_files, dict(processor.pass_message_data),
+            self.site, self.mode, self.publish_topic,
+            orbit=processor.orbit_number,
+        )
 
 
 def npp_rolling_runner(
@@ -636,9 +743,13 @@ def npp_rolling_runner(
     LOG.debug("Subscribe topics = %s", str(subscribe_topics))
     with posttroll.subscriber.Subscribe('',
                                         subscribe_topics, True) as subscr:
-        with Publish(**pubconf) as publisher:
-            while True:
-                viirs_proc.initialise()
+        while True:
+            viirs_proc.initialise()
+            proc_start_time = datetime.utcnow()
+            result_publisher = CompletedSdrPublisher(
+                viirs_proc, pubconf, site, mode, publish_topic)
+            result_publisher.start()
+            try:
                 for msg in subscr.recv(timeout=300):
                     status = viirs_proc.run(
                         msg, viirs_sdr_call, viirs_sdr_options,
@@ -647,29 +758,15 @@ def npp_rolling_runner(
                     LOG.debug("Status: %s", str(status))
                     if not status:
                         break  # end the loop and reinitialize !
+            finally:
+                # The final granule is submitted by run(None) before finish.
+                # Keep the publisher alive until every CSPP job has finished.
+                subd = result_publisher.finish()
 
-                LOG.debug(
-                    "Received message data = %s", str(viirs_proc.message_data))
-                proc_start_time = datetime.utcnow()
-                tobj = viirs_proc.pass_start_time
-                LOG.info("Time used in sub-dir name: " +
-                         str(tobj.strftime("%Y-%m-%d %H:%M")))
-                subd = create_subdirname(tobj, platform_name=viirs_proc.platform_name,
-                                         orbit=viirs_proc.orbit_number)
-                LOG.info("Create sub-directory for sdr files: %s" % str(subd))
-
-                LOG.info("Get the results from the multiprocessing pool-run")
-                for res in viirs_proc.cspp_results:
-                    working_dir, tmp_result_files = res.get()
-                    viirs_proc.result_files = tmp_result_files
-                    sdr_files = viirs_proc.pack_sdr_files(subd)
-                    LOG.info("Cleaning up directory %s" % working_dir)
-                    cleanup_cspp_workdir(working_dir)
-                    publish_sdr(publisher, sdr_files,
-                                viirs_proc.message_data,
-                                site, mode, publish_topic,
-                                orbit=viirs_proc.orbit_number)
-
+            LOG.debug("Received message data = %s", str(viirs_proc.message_data))
+            tobj = viirs_proc.pass_start_time
+            LOG.info("Time used in sub-dir name: %s", tobj.strftime("%Y-%m-%d %H:%M"))
+            if subd is not None:
                 make_okay_files(viirs_proc.sdr_home, subd)
 
                 LOG.info("Seconds to process SDR: {:.1f}".format(

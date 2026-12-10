@@ -26,7 +26,7 @@ class RecordingPool:
         """Initialize the class."""
         self.jobs = []
 
-    def apply_async(self, func, args=(), kwds=None):
+    def apply_async(self, func, args=(), kwds=None, callback=None, error_callback=None):
         """Mock of the apply_async function."""
         job = SimpleNamespace(func=func, args=tuple(args), kwargs=kwds or {})
         self.jobs.append(job)
